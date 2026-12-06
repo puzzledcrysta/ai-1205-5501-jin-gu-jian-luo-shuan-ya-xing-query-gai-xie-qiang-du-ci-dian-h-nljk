@@ -21,6 +21,7 @@
 | `torque_match_scorer` | 温度校准扭矩匹配、稳定 `logsumexp`/`softmax` 与自由能 OOD 拒识 | 模块门面 `service.py` | `src/fastener_bolt_query/torque_match_scorer/contracts.py` `src/fastener_bolt_query/torque_match_scorer/torque_calibrator.py` `src/fastener_bolt_query/torque_match_scorer/service.py` | `tests/test_torque_match_scorer.py` |
 | `bolt_dict_deploy` | SQLite WAL `BEGIN IMMEDIATE` 乐观锁发版、回滚与 `config_hash` 广播 | 模块门面 `service.py` | `src/fastener_bolt_query/bolt_dict_deploy/contracts.py` `src/fastener_bolt_query/bolt_dict_deploy/edition_store.py` `src/fastener_bolt_query/bolt_dict_deploy/service.py` | `tests/test_bolt_dict_deploy.py` |
 | `fastener_trace_log` | 改写树与拦截凭证落盘、哈希绑定汇总缓存与原子 JSON 快照 | 模块门面 `service.py` | `src/fastener_bolt_query/fastener_trace_log/contracts.py` `src/fastener_bolt_query/fastener_trace_log/audit_journal.py` `src/fastener_bolt_query/fastener_trace_log/service.py` | `tests/test_fastener_trace_log.py` |
+| `inquiry_retract_ledger` | 多行询价版本锁定、撤回与核对竞态串行化、幂等失效标记与整单口径回执 | 模块门面 `service.py` | `src/fastener_bolt_query/inquiry_retract_ledger/contracts.py` `src/fastener_bolt_query/inquiry_retract_ledger/retract_ledger.py` `src/fastener_bolt_query/inquiry_retract_ledger/service.py` | `tests/test_inquiry_retract_ledger.py` |
 
 ## 3. 边界条件与可靠性设计
 
@@ -36,12 +37,17 @@
 | 多字节混排与偏移映射保真 (`thread_pitch_lexer`) | 含全角数字、零宽字符与中文前缀导致高亮偏移错位；常见误区：先做 `replace`/NFKC 清洗后直接取清洗串下标切片 | 维护清洗字符到原串下标及 UTF-8 字节前缀表，还原精确字符与字节跨度 | `src/fastener_bolt_query/thread_pitch_lexer/pitch_scanner.py:156` | `tests/test_thread_pitch_lexer.py::TestThreadPitchLexer::test_multibyte_cjk_fullwidth_zerowidth_utf8_offsets` |
 | 束搜索预算与合法序列约束 (`fastener_syngraph`) | 词典改写树无限制展开或把 `10.9`/`A490` 改写为 `8.8`/`A325`；常见误区：按字符串比较 `"10.9" < "8.8"` 误判且不限束宽 | 按真实抗拉/保证载荷 MPa 阻断降级改写，并施加 `beam_width` 与 `max_hops` 截断 | `src/fastener_bolt_query/fastener_syngraph/rewrite_graph.py:152` | `tests/test_fastener_syngraph.py::TestFastenerSyngraph::test_beam_width_and_downgrade_blocking` |
 | 版本与参数变更缓存自动失效 (`fastener_syngraph`) | 词典发版或回滚后下游改写图、门禁与汇总仍命中旧缓存；常见误区：缓存键未绑定 `(edition_id, config_hash)` 或缺少失效广播 | 发版/回滚触发钩子清空三模块缓存，且每次查询核对 `(edition_id, config_hash)` | `src/fastener_bolt_query/fastener_syngraph/service.py:47` | `tests/test_fastener_trace_log.py::TestFastenerTraceLog::test_summary_cache_hit_and_invalidation_on_deploy` |
+| 撤回与核对结果竞态 (`inquiry_retract_ledger`) | 撤回与核对结果同时提交，有些行改写或核对没返回就撤走；常见误区：按到达先后覆盖/删除已写结论，或撤回后迟到结果直接放行 | `BEGIN IMMEDIATE` 串行化两类写入，终态与提交顺序无关：结论原样保留、追加失效标记，迟到结果落账但行保持失效、永不进入可放行清单 | `src/fastener_bolt_query/inquiry_retract_ledger/retract_ledger.py:143` | `tests/test_inquiry_retract_ledger.py::TestInquiryRetractLedger::test_late_result_after_withdrawal_recorded_but_not_releasable` |
+| 撤回重试幂等 (`inquiry_retract_ledger`) | 同一撤回重试重复作废或计数累计；常见误区：以行为为单位直接 UPDATE 导致重放产生第二条失效记录 | `withdrawal_id` 主键 + `(inquiry_id, line_id)` 唯一索引，重放返回 `WITHDRAW_DUPLICATE`/`WITHDRAW_ALREADY_WITHDRAWN`，不新增标记不累计 | `src/fastener_bolt_query/inquiry_retract_ledger/retract_ledger.py:214` | `tests/test_inquiry_retract_ledger.py::TestInquiryRetractLedger::test_withdrawal_retry_idempotent_no_accumulation` |
+| 询价词典版本锁定 (`inquiry_retract_ledger`) | 整份询价需锁定同一版词典，换版不能只改几行；常见误区：行结果直接采用当前生效版本，换版后新旧结论混入同一单 | 提交时快照 `(edition_id, config_hash)`，行结果版本不符即抛出 `InquiryEditionLockedError`（HTTP 409），需按新版另起整份询价 | `src/fastener_bolt_query/inquiry_retract_ledger/retract_ledger.py:78` | `tests/test_inquiry_retract_ledger.py::TestInquiryRetractLedger::test_edition_lock_rejects_result_from_newer_edition` |
+| 整单撤回口径 (`inquiry_retract_ledger`) | 撤回到达时结论已并入整单：整单一起退回重算会拖住其余行，只收回撤回行又可能放过整单级结论；常见误区：口径隐式硬编码，回执不说明 | `merge_policy` 显式选择：`PARTIAL_RETRACT`（默认，保留已完成行只收回撤回行）或 `WHOLE_ORDER_RECOMPUTE`（整单退回重算、全部行暂停放行）；回执携带 `policy_statement` 与 `order_status` 说明口径 | `src/fastener_bolt_query/inquiry_retract_ledger/retract_ledger.py:270` | `tests/test_inquiry_retract_ledger.py::TestInquiryRetractLedger::test_partial_retract_after_merge_keeps_completed_lines` |
 
 ## 4. 核心不变式与一致性约束
 
 - **版本与缓存一致性**：每次策略、词典、特征契约或权限配置发生发布或回滚，均生成确定性配置指纹并同步失效关联子系统缓存。
 - **并发写原子性**：所有状态切换均在 SQLite WAL 事务内执行版本校验与原子落盘，过期提交直接拒绝并保留错误码。
 - **数值与边界稳定性**：概率归一化、方差归约与空集指标计算均经过极端值保护，确保无 `NaN` / `Inf` 或除零异常。
+- **询价撤回一致性**：撤回与行结果写入在同一 `BEGIN IMMEDIATE` 事务域内串行化；失效只追加标记、不改写已落账结论；撤回按 `withdrawal_id` 幂等；整份询价锁定同一 `(edition_id, config_hash)`；整单口径（`merge_policy`）随每份回执显式下发。
 
 ## 5. 运行边界与非目标范围
 

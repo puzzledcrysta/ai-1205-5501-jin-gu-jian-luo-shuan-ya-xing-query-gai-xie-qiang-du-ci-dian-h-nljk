@@ -12,7 +12,15 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from . import FastenerBoltPipeline
-from .core import EditionNotFoundError, StaleDictionaryRevisionError
+from .core import (
+    EditionNotFoundError,
+    InquiryEditionLockedError,
+    InquiryLineNotFoundError,
+    InquiryNotFoundError,
+    InquiryStateError,
+    StaleDictionaryRevisionError,
+)
+from .inquiry_retract_ledger import MERGE_POLICY_PARTIAL_RETRACT, InquiryLineSpec
 
 RouteHandler = Callable[[dict[str, Any], dict[str, list[str]]], tuple[int, dict[str, Any]]]
 
@@ -31,6 +39,12 @@ class BoltApiApp:
             ("POST", "/api/v1/fastener/dict/deploy"): self.handle_deploy_dict,
             ("POST", "/api/v1/fastener/dict/rollback"): self.handle_rollback_dict,
             ("GET", "/api/v1/fastener/audit/recent"): self.handle_recent_audit,
+            ("POST", "/api/v1/fastener/inquiry/submit"): self.handle_inquiry_submit,
+            ("POST", "/api/v1/fastener/inquiry/result"): self.handle_inquiry_result,
+            ("POST", "/api/v1/fastener/inquiry/withdraw"): self.handle_inquiry_withdraw,
+            ("POST", "/api/v1/fastener/inquiry/merge"): self.handle_inquiry_merge,
+            ("POST", "/api/v1/fastener/inquiry/recompute"): self.handle_inquiry_recompute,
+            ("GET", "/api/v1/fastener/inquiry/receipt"): self.handle_inquiry_receipt,
         }
 
     def dispatch(
@@ -49,6 +63,17 @@ class BoltApiApp:
                 "expected_version": exc.expected_version,
                 "actual_version": exc.actual_version,
             }
+        except InquiryEditionLockedError as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": "INQUIRY_EDITION_LOCKED",
+                "inquiry_id": exc.inquiry_id,
+                "locked_edition_id": exc.locked_edition_id,
+                "provided_edition_id": exc.provided_edition_id,
+            }
+        except InquiryStateError as exc:
+            return HTTPStatus.CONFLICT, {"error": "INQUIRY_STATE_CONFLICT", "detail": str(exc)}
+        except (InquiryNotFoundError, InquiryLineNotFoundError) as exc:
+            return HTTPStatus.NOT_FOUND, {"error": "INQUIRY_NOT_FOUND", "detail": str(exc)}
         except EditionNotFoundError as exc:
             return HTTPStatus.NOT_FOUND, {"error": "EDITION_NOT_FOUND", "detail": str(exc)}
         except (ValueError, KeyError, TypeError) as exc:
@@ -128,6 +153,71 @@ class BoltApiApp:
         receipts = [r.as_dict() for r in self.pipeline.trace_log.recent_receipts(limit=limit)]
         summary = self.pipeline.trace_log.edition_summary().as_dict()
         return HTTPStatus.OK, {"receipts": receipts, "summary": summary}
+
+    def handle_inquiry_submit(
+        self, body: dict[str, Any], query_params: dict[str, list[str]]
+    ) -> tuple[int, dict[str, Any]]:
+        lines = [
+            InquiryLineSpec(line_id=str(item["line_id"]), query_text=str(item["query_text"]))
+            for item in body["lines"]
+        ]
+        receipt = self.pipeline.inquiry_ledger.submit_inquiry(
+            lines=lines,
+            merge_policy=str(body.get("merge_policy", MERGE_POLICY_PARTIAL_RETRACT)),
+        )
+        return HTTPStatus.OK, receipt.as_dict()
+
+    def handle_inquiry_result(
+        self, body: dict[str, Any], query_params: dict[str, list[str]]
+    ) -> tuple[int, dict[str, Any]]:
+        inquiry_id = str(body["inquiry_id"])
+        line_id = str(body["line_id"])
+        stage = str(body["stage"])
+        payload = body.get("payload") or {}
+        if stage == "rewrite":
+            receipt = self.pipeline.inquiry_ledger.record_rewrite(
+                inquiry_id=inquiry_id, line_id=line_id, rewrite_payload=payload
+            )
+        elif stage == "verify":
+            receipt = self.pipeline.inquiry_ledger.record_verification(
+                inquiry_id=inquiry_id,
+                line_id=line_id,
+                approved=bool(body["approved"]),
+                verify_payload=payload,
+            )
+        else:
+            raise ValueError(f"Unknown stage: {stage}")
+        return HTTPStatus.OK, receipt.as_dict()
+
+    def handle_inquiry_withdraw(
+        self, body: dict[str, Any], query_params: dict[str, list[str]]
+    ) -> tuple[int, dict[str, Any]]:
+        receipt = self.pipeline.inquiry_ledger.withdraw_line(
+            inquiry_id=str(body["inquiry_id"]),
+            line_id=str(body["line_id"]),
+            withdrawal_id=str(body["withdrawal_id"]),
+            reason=str(body.get("reason", "")),
+        )
+        return HTTPStatus.OK, receipt.as_dict()
+
+    def handle_inquiry_merge(
+        self, body: dict[str, Any], query_params: dict[str, list[str]]
+    ) -> tuple[int, dict[str, Any]]:
+        receipt = self.pipeline.inquiry_ledger.merge_order(str(body["inquiry_id"]))
+        return HTTPStatus.OK, receipt.as_dict()
+
+    def handle_inquiry_recompute(
+        self, body: dict[str, Any], query_params: dict[str, list[str]]
+    ) -> tuple[int, dict[str, Any]]:
+        receipt = self.pipeline.inquiry_ledger.recompute_order(str(body["inquiry_id"]))
+        return HTTPStatus.OK, receipt.as_dict()
+
+    def handle_inquiry_receipt(
+        self, body: dict[str, Any], query_params: dict[str, list[str]]
+    ) -> tuple[int, dict[str, Any]]:
+        inquiry_id = str(query_params["inquiry_id"][0])
+        receipt = self.pipeline.inquiry_ledger.receipt(inquiry_id)
+        return HTTPStatus.OK, receipt.as_dict()
 
 
 def create_bolt_http_server(

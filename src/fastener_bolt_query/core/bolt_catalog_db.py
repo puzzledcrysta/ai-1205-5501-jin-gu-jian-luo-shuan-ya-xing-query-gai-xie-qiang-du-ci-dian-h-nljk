@@ -29,6 +29,31 @@ class EditionNotFoundError(BoltQueryError):
     """Raised when rollback or lookup targets an unknown edition id."""
 
 
+class InquiryNotFoundError(BoltQueryError):
+    """Raised when an inquiry ledger operation targets an unknown inquiry id."""
+
+
+class InquiryLineNotFoundError(BoltQueryError):
+    """Raised when an inquiry ledger operation targets an unknown line id."""
+
+
+class InquiryEditionLockedError(BoltQueryError):
+    """Raised when a line result arrives under a different dictionary edition than the inquiry lock."""
+
+    def __init__(self, inquiry_id: str, locked_edition_id: int, provided_edition_id: int) -> None:
+        super().__init__(
+            f"Inquiry {inquiry_id} locked to edition {locked_edition_id}, "
+            f"but line result carries edition {provided_edition_id}"
+        )
+        self.inquiry_id = inquiry_id
+        self.locked_edition_id = locked_edition_id
+        self.provided_edition_id = provided_edition_id
+
+
+class InquiryStateError(BoltQueryError):
+    """Raised when an inquiry state transition is not allowed (e.g. merge with pending lines)."""
+
+
 def canonical_sha256(payload: Any) -> str:
     """Compute deterministic SHA-256 hex digest over JSON-serializable payload."""
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -124,6 +149,39 @@ class CatalogVault:
                     payload_json TEXT NOT NULL,
                     recorded_at_utc TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS inquiry_batches (
+                    inquiry_id TEXT PRIMARY KEY,
+                    edition_id INTEGER NOT NULL,
+                    config_hash TEXT NOT NULL,
+                    merge_policy TEXT NOT NULL,
+                    order_status TEXT NOT NULL,
+                    merge_seq INTEGER NOT NULL DEFAULT 0,
+                    created_at_utc TEXT NOT NULL,
+                    merged_at_utc TEXT
+                );
+                CREATE TABLE IF NOT EXISTS inquiry_lines (
+                    inquiry_id TEXT NOT NULL,
+                    line_id TEXT NOT NULL,
+                    line_seq INTEGER NOT NULL,
+                    query_text TEXT NOT NULL,
+                    rewrite_status TEXT NOT NULL DEFAULT 'PENDING',
+                    verify_status TEXT NOT NULL DEFAULT 'PENDING',
+                    conclusion_json TEXT,
+                    invalidated INTEGER NOT NULL DEFAULT 0,
+                    invalidation_marker_json TEXT,
+                    late_result_after_withdrawal INTEGER NOT NULL DEFAULT 0,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (inquiry_id, line_id)
+                );
+                CREATE TABLE IF NOT EXISTS inquiry_withdrawals (
+                    withdrawal_id TEXT PRIMARY KEY,
+                    inquiry_id TEXT NOT NULL,
+                    line_id TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    recorded_at_utc TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_inquiry_withdrawals_line
+                    ON inquiry_withdrawals(inquiry_id, line_id);
                 """
             )
 

@@ -13,6 +13,7 @@
 - **扭矩匹配稳定校准与 OOD 拒识 (`torque_match_scorer`)**：对极端 logits 采用局部最大值平移 `logsumexp`/`softmax`（对齐 60 位 `Decimal`），结合自由能阈值拒绝非紧固件域外查询。
 - **SQLite WAL 乐观锁词典换版 (`bolt_dict_deploy`)**：通过 `BEGIN IMMEDIATE` 校验 `expected_version` 实现原子发版/回滚，生成 `config_hash` 并联动下游模块缓存失效。
 - **选型改写树与拦截凭证台账 (`fastener_trace_log`)**：记录改写分支、低强度拦截原因码与原子 JSON 快照导出。
+- **多行询价撤回台账 (`inquiry_retract_ledger`)**：整份询价锁定同一版 `(edition_id, config_hash)` 词典（换版不能只改几行）；撤回与核对结果竞态由 `BEGIN IMMEDIATE` 串行化，撤回行结论原样保留、追加失效标记、永不进入可放行清单；同一 `withdrawal_id` 重试幂等不累计；回执逐行给出改写/核对状态并显式携带整单口径（`PARTIAL_RETRACT` 部分收回 / `WHOLE_ORDER_RECOMPUTE` 整单退回重算）。
 
 ## 快速运行
 
@@ -25,6 +26,9 @@ PYTHONPATH=src python3 -m fastener_bolt_query.cli demo
 
 # 运行脏查询、强度错代与陈旧词典冲突退化演示
 PYTHONPATH=src python3 -m fastener_bolt_query.cli degraded
+
+# 运行多行询价撤回竞态与整单口径演示
+PYTHONPATH=src python3 -m fastener_bolt_query.cli inquiry
 
 # 启动标准库 HTTP API 服务（默认端口 8000，Compose 映射 18501）
 PYTHONPATH=src python3 -m fastener_bolt_query.server --host 0.0.0.0 --port 8000
@@ -40,3 +44,9 @@ PYTHONPATH=src python3 -m fastener_bolt_query.server --host 0.0.0.0 --port 8000
 - `POST /api/v1/fastener/dict/deploy`：乐观锁发布新强度词典版本
 - `POST /api/v1/fastener/dict/rollback`：回滚词典到指定历史版本
 - `GET /api/v1/fastener/audit/recent`：查询近期选型改写与拦截回执
+- `POST /api/v1/fastener/inquiry/submit`：提交多行规格询价（锁定当前词典版本与整单口径）
+- `POST /api/v1/fastener/inquiry/result`：逐行回写改写/核对结果（版本不符返回 409）
+- `POST /api/v1/fastener/inquiry/withdraw`：按 `withdrawal_id` 幂等撤回询价行
+- `POST /api/v1/fastener/inquiry/merge`：合并整单结论（未核对完的行会阻塞合并，已撤回行除外）
+- `POST /api/v1/fastener/inquiry/recompute`：整单退回重算完成后恢复合并状态
+- `GET /api/v1/fastener/inquiry/receipt`：查询询价回执（逐行改写/核对状态、可放行清单与口径说明）

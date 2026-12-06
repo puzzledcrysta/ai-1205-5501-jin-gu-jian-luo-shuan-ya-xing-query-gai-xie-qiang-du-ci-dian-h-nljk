@@ -9,6 +9,7 @@ from .bolt_grade_norm import BoltGradeNormService
 from .core import CatalogVault, load_bolt_defaults
 from .fastener_syngraph import FastenerSyngraphService
 from .fastener_trace_log import FastenerTraceLogService
+from .inquiry_retract_ledger import InquiryRetractLedgerService
 from .tensile_block_gate import CandidateSkuSpec, TensileBlockGateService
 from .thread_pitch_lexer import ThreadPitchLexerService
 from .torque_match_scorer import TorqueMatchScorerService
@@ -58,6 +59,11 @@ class FastenerBoltPipeline:
             vault=self.vault,
             dict_service=self.dict_deploy,
             snapshot_path=str(snap_base / "trace_snapshot.json"),
+        )
+        self.inquiry_ledger = InquiryRetractLedgerService(
+            vault=self.vault,
+            dict_service=self.dict_deploy,
+            snapshot_path=str(snap_base / "inquiry_retract_snapshot.json"),
         )
 
     def process_query(

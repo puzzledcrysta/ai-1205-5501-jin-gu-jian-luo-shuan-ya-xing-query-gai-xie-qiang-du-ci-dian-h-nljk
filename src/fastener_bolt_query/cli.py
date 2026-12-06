@@ -9,6 +9,10 @@ from typing import Any
 
 from . import FastenerBoltPipeline, load_sample_catalog
 from .core import StaleDictionaryRevisionError
+from .inquiry_retract_ledger import (
+    MERGE_POLICY_WHOLE_ORDER_RECOMPUTE,
+    InquiryLineSpec,
+)
 
 
 def _run_demo(db_path: str | None) -> dict[str, Any]:
@@ -107,6 +111,64 @@ def _run_degraded(db_path: str | None) -> dict[str, Any]:
         }
 
 
+def _run_inquiry_demo(db_path: str | None) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmp:
+        target_db = Path(db_path) if db_path else Path(tmp) / "bolt_inquiry.db"
+        pipe = FastenerBoltPipeline(target_db, snapshot_dir=target_db.parent)
+        svc = pipe.inquiry_ledger
+
+        # 采购提交三行规格询价（整单锁定当前词典版本，默认 PARTIAL_RETRACT 口径）
+        partial = svc.submit_inquiry(
+            lines=[
+                InquiryLineSpec("L1", "M12x1.75 10.9 达克罗"),
+                InquiryLineSpec("L2", 'UNC 1/2"-13 A490'),
+                InquiryLineSpec("L3", "M10x1.25 8.8 电镀锌"),
+            ]
+        )
+        iid = partial.inquiry_id
+        svc.record_rewrite(iid, "L1", {"seed_term": "M12x1.75-10.9", "branches": 3})
+        svc.record_verification(iid, "L1", approved=True, verify_payload={"top_sku_id": "BOLT-M12-109-ISO4017"})
+        svc.record_rewrite(iid, "L2", {"seed_term": "UNC 1/2-13 A490", "branches": 2})
+        # 撤回与核对竞态：L2 核对未返回即被撤走；同一撤回重试不重复作废或累计
+        svc.withdraw_line(iid, "L2", withdrawal_id="WD-L2-001", reason="采购取消该行")
+        duplicate = svc.withdraw_line(iid, "L2", withdrawal_id="WD-L2-001", reason="采购取消该行")
+        # L2 迟到的核对结果仍原样落账，但行保持失效、不得放行
+        svc.record_verification(iid, "L2", approved=True, verify_payload={"top_sku_id": "BOLT-UNC-12-A490"})
+        svc.record_rewrite(iid, "L3", {"seed_term": "M10x1.25-8.8", "branches": 2})
+        svc.record_verification(iid, "L3", approved=False, verify_payload={"reason": "ZINC_12_9_HYDROGEN_RISK"})
+        merged = svc.merge_order(iid)
+
+        # 整单口径对照：WHOLE_ORDER_RECOMPUTE 下撤回到达时已并入整单 → 整单退回重算
+        whole = svc.submit_inquiry(
+            lines=[
+                InquiryLineSpec("W1", "M12x1.75 10.9 达克罗"),
+                InquiryLineSpec("W2", "M8x1.25 10.9 发黑"),
+            ],
+            merge_policy=MERGE_POLICY_WHOLE_ORDER_RECOMPUTE,
+        )
+        wid = whole.inquiry_id
+        svc.record_verification(wid, "W1", approved=True, verify_payload={"top_sku_id": "BOLT-M12-109-ISO4017"})
+        svc.record_verification(wid, "W2", approved=True, verify_payload={"top_sku_id": "BOLT-M8-109-BLK"})
+        svc.merge_order(wid)
+        recalled = svc.withdraw_line(wid, "W2", withdrawal_id="WD-W2-001", reason="供应商批次召回")
+        recomputed = svc.recompute_order(wid)
+
+        return {
+            "mode": "inquiry",
+            "partial_retract": {
+                "inquiry_id": iid,
+                "duplicate_withdrawal_event": duplicate.last_event,
+                "duplicate_withdrawal_count": duplicate.withdrawal_count,
+                "merged_receipt": merged.as_dict(),
+            },
+            "whole_order_recompute": {
+                "inquiry_id": wid,
+                "recalled_receipt": recalled.as_dict(),
+                "recomputed_receipt": recomputed.as_dict(),
+            },
+        }
+
+
 def _run_lex(query_text: str) -> dict[str, Any]:
     with tempfile.TemporaryDirectory() as tmp:
         pipe = FastenerBoltPipeline(Path(tmp) / "bolt_lex.db")
@@ -136,6 +198,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_deg = sub.add_parser("degraded", help="Run dirty query, downgrade block, and stale lock demo")
     p_deg.add_argument("--db-path", default=None)
 
+    p_inq = sub.add_parser("inquiry", help="Run multi-line inquiry withdrawal race demo")
+    p_inq.add_argument("--db-path", default=None)
+
     p_lex = sub.add_parser("lex", help="Tokenize fastener specification query with byte offsets")
     p_lex.add_argument("--query", required=True)
 
@@ -154,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         output = _run_demo(args.db_path)
     elif args.command == "degraded":
         output = _run_degraded(args.db_path)
+    elif args.command == "inquiry":
+        output = _run_inquiry_demo(args.db_path)
     elif args.command == "lex":
         output = _run_lex(args.query)
     elif args.command == "deploy-dict":
